@@ -39,6 +39,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("cash_radar")
 
+MSK_TZ = timezone(timedelta(hours=3))
 _scan_lock = threading.Lock()
 
 
@@ -122,10 +123,11 @@ def build_admin_menu() -> tuple[str, list[list[dict[str, str]]]]:
         "`/add_channel @имя [банк]` — добавить канал\n"
         "`/del_channel @имя` — удалить канал\n"
         "`/add_user ID` / `/del_user ID` — доступ\n"
-        "`/scan` — запустить проверку прямо сейчас"
+        "`/scan` — проверить каналы | `/test_ai` — тест ИИ"
     )
     buttons = [
         [cb_btn("📊 Статус и токены", "admin:status")],
+        [cb_btn("🧪 Тест GigaChat", "admin:test_ai")],
         [cb_btn("📡 Список каналов", "admin:channels")],
         [cb_btn("👥 Пользователи", "admin:users")],
         [cb_btn("🔄 Проверить каналы сейчас", "admin:scan")],
@@ -200,7 +202,14 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
     if not _scan_lock.acquire(blocking=False):
         return {"skipped_busy": 1}
 
-    stats = {"channels_checked": 0, "channels_skipped": 0, "posts_new": 0, "ai_calls": 0, "deals_sent": 0}
+    stats = {
+        "channels_checked": 0,
+        "channels_skipped": 0,
+        "posts_new": 0,
+        "ai_calls": 0,
+        "ai_errors": 0,
+        "deals_sent": 0,
+    }
     try:
         active_users = db.get_active_users()
         if not active_users:
@@ -218,7 +227,6 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
             ch_bank = ch["bank_key"]
             last_id = ch["last_post_id"]
 
-            # Ленивый парсинг: если канал привязан к банку/сети, и он ни у кого не выбран — пропускаем!
             if ch_bank and ch_bank not in active_banks:
                 stats["channels_skipped"] += 1
                 continue
@@ -236,7 +244,6 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
 
             newest_id = max(p["post_id"] for p in posts)
 
-            # Защита от лавины старых постов при самом первом запуске нового канала
             if last_id == 0:
                 cutoff = now_utc - timedelta(hours=FIRST_RUN_LOOKBACK_HOURS)
                 candidates = [
@@ -271,15 +278,26 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                     break
 
                 ai_calls_this_cycle += 1
-                stats["ai_calls"] += 1
-                db.inc_stat("posts_ai_checked")
                 db.mark_post_seen(uname, pid)
 
                 deal = gc.analyze_post(post["text"], uname, ch_bank)
-                if not deal or not deal["is_worthy"]:
-                    if deal:
-                        logger.info("ИИ отклонил @%s/%s: %s", uname, pid, deal.get("reject_reason"))
+                if deal is None:
+                    stats["ai_errors"] += 1
+                    db.inc_stat("posts_ai_errors")
+                    db.set_meta("last_ai_error", gc.last_error)
                     continue
+
+                stats["ai_calls"] += 1
+                db.inc_stat("posts_ai_checked")
+                db.set_meta("last_ai_error", "нет")
+
+                if not deal["is_worthy"]:
+                    reason_txt = deal.get("reject_reason") or "не подошёл под критерии"
+                    db.set_meta("last_ai_verdict", f"@{uname}/{pid} — отклонён ({reason_txt}) [{gc.last_tokens} ток.]")
+                    logger.info("ИИ отклонил @%s/%s: %s", uname, pid, reason_txt)
+                    continue
+
+                db.set_meta("last_ai_verdict", f"@{uname}/{pid} — ПРИНЯТ: {deal['title']} [{gc.last_tokens} ток.]")
 
                 recent_deals = db.get_recent_deals(hours=DEDUP_HOURS)
                 if is_duplicate_deal(deal["title"], deal["bank"], recent_deals):
@@ -312,10 +330,10 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
             if newest_id > last_id:
                 db.update_channel_last_post(uname, newest_id)
 
-            time.sleep(0.8)  # Щадящая пауза между запросами к t.me/s/
+            time.sleep(0.8)
 
         db.cleanup_old_records()
-        db.set_meta("last_scan_at", datetime.now().strftime("%d.%m.%Y %H:%M:%S"))
+        db.set_meta("last_scan_at", datetime.now(MSK_TZ).strftime("%d.%m.%Y %H:%M:%S МСК"))
         db.set_meta("last_scan_error", "; ".join(errors[:3]) if errors else "нет")
         logger.info("Цикл завершён: %s", stats)
         return stats
@@ -340,6 +358,9 @@ def build_status_text(db: Database, gc: GigaChatClient) -> str:
     balance = gc.get_balance()
     active_banks = sorted(db.get_active_bank_keys())
     banks_str = ", ".join(BANKS.get(b, b) for b in active_banks) or "нет"
+    ai_errors = db.get_meta("stat_posts_ai_errors", "0")
+    last_ai_err = db.get_meta("last_ai_error", "нет")
+    last_ai_verdict = db.get_meta("last_ai_verdict", "ещё не было")
     return (
         f"**📊 Статус КэшРадара**\n\n"
         f"👥 Пользователей (активных/всего): {st['users_active']} / {st['users_total']}\n"
@@ -347,8 +368,11 @@ def build_status_text(db: Database, gc: GigaChatClient) -> str:
         f"🏦 Активные банки/сети: {banks_str}\n\n"
         f"🔎 Просмотрено постов: {st['posts_scanned']}\n"
         f"🧹 Отсеяно кодом (до ИИ): {st['posts_prefiltered']}\n"
-        f"🤖 Проверено GigaChat: {st['posts_ai_checked']}\n"
+        f"🤖 Проверено GigaChat (ок / ошибок): {st['posts_ai_checked']} / {ai_errors}\n"
         f"🔥 Найдено годных акций: {st['deals_found']}\n\n"
+        f"🧠 Модель: `{GIGACHAT_MODEL}`\n"
+        f"📝 Последний вердикт ИИ: {last_ai_verdict}\n"
+        f"❗ Последняя ошибка ИИ: {last_ai_err}\n\n"
         f"🕒 Последний скан: {st['last_scan_at']}\n"
         f"⚠️ Ошибки скана: {st['last_scan_error']}\n"
         f"🪙 Токены GigaChat: {balance}"
@@ -373,6 +397,19 @@ def notify_admins_new_user(api: MaxBotAPI, db: Database, user_id: int, name: str
                 api.send_message(text=text, user_id=adm_id, buttons=buttons)
             except Exception as exc:
                 logger.warning("Не смог уведомить админа %s: %s", adm_id, exc)
+
+
+def run_ai_test_async(api: MaxBotAPI, gc: GigaChatClient, chat_id: Optional[int], user_id: int) -> None:
+    res = gc.test_connection()
+    try:
+        api.send_message(
+            text=res,
+            chat_id=chat_id,
+            user_id=None if chat_id else user_id,
+            buttons=[[cb_btn("⬅️ В админку", "admin:menu")]],
+        )
+    except Exception as exc:
+        logger.warning("Не удалось отправить результат теста ИИ: %s", exc)
 
 
 def handle_text_or_start(
@@ -406,7 +443,6 @@ def handle_text_or_start(
     parts = cmd.split()
     command = parts[0].lower() if parts else "/start"
 
-    # Пользовательские команды
     if command in ("/start", "/menu", "меню"):
         menu_text, buttons = build_main_menu(user)
         api.send_message(menu_text, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=buttons)
@@ -423,7 +459,6 @@ def handle_text_or_start(
         api.send_message(menu_text, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=buttons)
         return
 
-    # Админские команды (жёсткая проверка ADMIN_IDS)
     admin_commands = {
         "/admin",
         "/status",
@@ -433,6 +468,7 @@ def handle_text_or_start(
         "/add_user",
         "/del_user",
         "/scan",
+        "/test_ai",
     }
     if command in admin_commands:
         if not is_admin(user_id):
@@ -446,6 +482,11 @@ def handle_text_or_start(
 
         if command == "/status":
             api.send_message(build_status_text(db, gc), chat_id=chat_id)
+            return
+
+        if command == "/test_ai":
+            api.send_message("🧪 Проверяю связь с GigaChat...", chat_id=chat_id)
+            threading.Thread(target=run_ai_test_async, args=(api, gc, chat_id, user_id), daemon=True).start()
             return
 
         if command == "/channels":
@@ -514,7 +555,6 @@ def handle_text_or_start(
             threading.Thread(target=scan_once, args=(db, gc, api), daemon=True).start()
             return
 
-    # Любой другой текст — просто показываем главное меню
     menu_text, buttons = build_main_menu(user)
     api.send_message(menu_text, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=buttons)
 
@@ -542,6 +582,18 @@ def handle_callback(
         return
 
     def reply(text: str, buttons: Optional[list[list[dict[str, str]]]] = None, toast: Optional[str] = None):
+        # Штатный способ MAX: обновляем сообщение и закрываем callback одним запросом
+        try:
+            api.answer_callback(
+                callback_id=callback_id,
+                text=text,
+                buttons=buttons,
+                notification=toast,
+            )
+            return
+        except Exception as exc:
+            logger.warning("answer_callback с message не прошёл (%s), пробую edit_message", exc)
+
         if message_id:
             try:
                 api.edit_message(message_id=message_id, text=text, buttons=buttons)
@@ -549,9 +601,13 @@ def handle_callback(
                 api.send_message(text=text, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=buttons)
         else:
             api.send_message(text=text, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=buttons)
-        api.answer_callback(callback_id, notification=toast)
 
-    # Навигация по меню
+        if toast:
+            try:
+                api.answer_callback(callback_id=callback_id, notification=toast)
+            except Exception:
+                pass
+
     if payload == "menu:main":
         t, b = build_main_menu(user)
         reply(t, b)
@@ -596,7 +652,6 @@ def handle_callback(
         reply(t, b)
         return
 
-    # --- Админские коллбэки ---
     if payload.startswith(("admin:", "approve:", "reject:")):
         if not is_admin(user_id):
             api.answer_callback(callback_id, notification="Только для администратора")
@@ -609,6 +664,11 @@ def handle_callback(
 
         if payload == "admin:status":
             reply(build_status_text(db, gc), [[cb_btn("⬅️ В админку", "admin:menu")]])
+            return
+
+        if payload == "admin:test_ai":
+            api.answer_callback(callback_id, notification="Проверяю GigaChat...")
+            threading.Thread(target=run_ai_test_async, args=(api, gc, chat_id, user_id), daemon=True).start()
             return
 
         if payload == "admin:channels":
@@ -656,7 +716,7 @@ def handle_callback(
             reply(f"❌ Запрос пользователя `{target_id}` отклонён.", toast="Отклонено")
             return
 
-    api.answer_callback(callback_id)
+    api.answer_callback(callback_id, notification="Готово")
 
 
 def handle_update(update: dict[str, Any], db: Database, gc: GigaChatClient, api: MaxBotAPI) -> None:
@@ -703,7 +763,7 @@ def handle_update(update: dict[str, Any], db: Database, gc: GigaChatClient, api:
 
 def main() -> None:
     if not MAX_BOT_TOKEN:
-        logger.critical("Не задана переменная окружения MAX_BOT_TOKEN!")
+        logger.critical("Не задана переменная окружения MAX_BOT_TOKEN / BOT_TOKEN!")
         sys.exit(1)
 
     db = Database(DB_PATH)
@@ -722,12 +782,10 @@ def main() -> None:
         me = api.get_me()
         logger.info("Бот подключён к MAX: %s", me.get("name") or me)
     except Exception as exc:
-        logger.error("Не удалось выполнить /me в MAX API (проверь MAX_BOT_TOKEN и MAX_API_BASE_URL): %s", exc)
+        logger.error("Не удалось выполнить /me в MAX API (проверь токен и MAX_API_BASE_URL): %s", exc)
 
-    # Запуск фонового сканера Telegram-каналов
     threading.Thread(target=scanner_loop, args=(db, gc, api), daemon=True).start()
 
-    # Long Polling loop
     marker: Optional[int] = None
     logger.info("Запускаю Long Polling MAX...")
     while True:
