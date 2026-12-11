@@ -125,10 +125,18 @@ class MaxBotAPI:
         self,
         callback_id: str,
         notification: Optional[str] = None,
+        text: Optional[str] = None,
+        buttons: Optional[list[list[dict[str, Any]]]] = None,
+        fmt: Optional[str] = "markdown",
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
+        if text is not None:
+            body["message"] = self._build_body(text=text, buttons=buttons, fmt=fmt)
         if notification:
             body["notification"] = notification
+        # MAX API требует хотя бы message или notification — пустой словарь не отправляем
+        if not body:
+            return {}
         return self._request(
             "POST",
             "/answers",
