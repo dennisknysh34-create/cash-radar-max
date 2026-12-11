@@ -1,0 +1,218 @@
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from typing import Any, Optional
+
+import requests
+import urllib3
+
+from config import BANKS, CATEGORIES, DEAL_TYPES
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+logger = logging.getLogger(__name__)
+
+OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
+BALANCE_URL = "https://gigachat.devices.sberbank.ru/api/v1/balance"
+
+SYSTEM_PROMPT = f"""Ты — строгий фильтр выгодных акций и скидок для личного бота.
+Тебе дают текст публичного поста из Telegram-канала. Оцени, действительно ли это стоящая выгода.
+
+КРИТЕРИИ ОТБОРА (is_worthy = true ТОЛЬКО если выполнено хотя бы одно):
+1. bank_cashback: кэшбэк банка/сети СТРОГО ОТ 50% до 100% (или возврат полной стоимости товара / акция формата "1000 ₽ за покупку от 1000 ₽"). Кэшбэк меньше 50% ВСЕГДА отклоняй (is_worthy = false).
+2. price_error: явная ошибка цены / баг на маркетплейсе или в магазине (товар продаётся в разы дешевле рынка или за копейки).
+3. marketplace: действительно крупная, ощутимая скидка на маркетплейсе (WB, Ozon, Я.Маркет, Мегамаркет и др.) — ощутимое падение цены от ~40% ниже обычной, без накрученного "перечёркнутого ценника".
+4. promo: весомый промокод (от ~25-30% или крупная сумма), который работает ДЛЯ ВСЕХ или НА ПОВТОРНЫЕ заказы. Промокоды только на первый заказ / для новых клиентов или на мелкие 5-20% ВСЕГДА отклоняй (is_worthy = false).
+
+ВСЕГДА отклоняй (is_worthy = false):
+- новости банков, советы, финансовые статьи, розыгрыши, конкурсы;
+- оформление кредиток, займов, вкладов, подписок ради мелкого бонуса;
+- обычные повседневные скидки 10-30% без реального профита.
+
+Верни СТРОГО валидный JSON без пояснений снаружи:
+{{
+  "is_worthy": true или false,
+  "deal_type": одно из {list(DEAL_TYPES.keys())},
+  "bank": одно из {list(BANKS.keys())} (если акция не привязана к конкретному банку/сети — ставь "other"),
+  "category": одно из {list(CATEGORIES.keys()) + ["universal"]} ("universal" ставь ТОЛЬКО если акция действует на любые покупки без привязки к категории товара, например СБП/любая покупка),
+  "title": "Короткий понятный заголовок до 80 символов",
+  "summary": "2-4 короткие строки по делу: что дают, где/как получить, лимит/цена, есть ли подвох",
+  "reject_reason": "короткая причина отказа, если is_worthy=false, иначе пустая строка"
+}}
+"""
+
+
+class GigaChatClient:
+    def __init__(
+        self,
+        credentials: str,
+        scope: str = "GIGACHAT_API_PERS",
+        model: str = "GigaChat",
+        cooldown_sec: float = 15.0,
+        verify=False,
+    ):
+        # Убираем случайный префикс Basic, если пользователь вставил ключ с ним
+        cleaned = credentials.strip()
+        if cleaned.lower().startswith("basic "):
+            cleaned = cleaned[6:].strip()
+        self.credentials = cleaned
+        self.scope = scope
+        self.model = model
+        self.cooldown_sec = cooldown_sec
+        self.verify = verify
+
+        self._lock = threading.Lock()
+        self._access_token: Optional[str] = None
+        self._token_expires_at: float = 0.0
+        self._last_call_at: float = 0.0
+
+    def _get_token(self) -> str:
+        now = time.time()
+        if self._access_token and now < (self._token_expires_at - 90):
+            return self._access_token
+
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "RqUID": str(uuid.uuid4()),
+            "Authorization": f"Basic {self.credentials}",
+        }
+        resp = requests.post(
+            OAUTH_URL,
+            headers=headers,
+            data={"scope": self.scope},
+            timeout=20,
+            verify=self.verify,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self._access_token = data["access_token"]
+        expires_ms = data.get("expires_at", 0)
+        self._token_expires_at = (expires_ms / 1000.0) if expires_ms else (now + 1700)
+        return self._access_token
+
+    def _wait_cooldown(self) -> None:
+        elapsed = time.time() - self._last_call_at
+        if elapsed < self.cooldown_sec:
+            time.sleep(self.cooldown_sec - elapsed)
+
+    @staticmethod
+    def _extract_json(raw_text: str) -> Optional[dict[str, Any]]:
+        cleaned = raw_text.strip()
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if not match:
+                return None
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError:
+                return None
+
+    def analyze_post(
+        self,
+        post_text: str,
+        channel: str,
+        channel_bank_key: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Однопоточный вызов с очередью и кулдауном под лимиты бесплатного тарифа."""
+        if not self.credentials:
+            logger.error("GIGACHAT_CREDENTIALS не задан")
+            return None
+
+        with self._lock:
+            self._wait_cooldown()
+            try:
+                token = self._get_token()
+                hint = f"\nПодсказка по каналу: @{channel}"
+                if channel_bank_key:
+                    hint += f" (официальный канал: {channel_bank_key})"
+
+                payload = {
+                    "model": self.model,
+                    "temperature": 0.1,
+                    "max_tokens": 450,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": f"Текст поста:\n{post_text[:2500]}{hint}"},
+                    ],
+                }
+                resp = requests.post(
+                    CHAT_URL,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    json=payload,
+                    timeout=35,
+                    verify=self.verify,
+                )
+                self._last_call_at = time.time()
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = self._extract_json(content)
+                if not parsed:
+                    logger.warning("GigaChat вернул невалидный JSON: %s", content[:300])
+                    return None
+                return self._normalize_result(parsed, channel_bank_key)
+            except Exception as exc:
+                self._last_call_at = time.time()
+                logger.exception("Ошибка вызова GigaChat: %s", exc)
+                return None
+
+    @staticmethod
+    def _normalize_result(
+        data: dict[str, Any], channel_bank_key: Optional[str]
+    ) -> dict[str, Any]:
+        deal_type = str(data.get("deal_type", "marketplace")).strip()
+        if deal_type not in DEAL_TYPES:
+            deal_type = "marketplace"
+
+        bank = str(data.get("bank", "other")).strip()
+        if bank not in BANKS:
+            bank = channel_bank_key if channel_bank_key in BANKS else "other"
+
+        valid_cats = set(CATEGORIES.keys()) | {"universal"}
+        category = str(data.get("category", "other")).strip()
+        if category not in valid_cats:
+            category = "other"
+
+        return {
+            "is_worthy": bool(data.get("is_worthy", False)),
+            "deal_type": deal_type,
+            "bank": bank,
+            "category": category,
+            "title": str(data.get("title", "")).strip()[:100],
+            "summary": str(data.get("summary", "")).strip()[:700],
+            "reject_reason": str(data.get("reject_reason", "")).strip()[:120],
+        }
+
+    def get_balance(self) -> str:
+        """Возвращает остаток токенов по моделям для команды /status."""
+        if not self.credentials:
+            return "ключ не задан"
+        with self._lock:
+            try:
+                token = self._get_token()
+                resp = requests.get(
+                    BALANCE_URL,
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    timeout=15,
+                    verify=self.verify,
+                )
+                if resp.status_code != 200:
+                    return f"недоступно (HTTP {resp.status_code})"
+                items = resp.json().get("balance", [])
+                if not items:
+                    return "нет данных"
+                lines = [f"{it.get('usage')}: {it.get('value'):,}".replace(",", " ") for it in items]
+                return "; ".join(lines)
+            except Exception as exc:
+                return f"ошибка ({exc})"
