@@ -206,6 +206,7 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
         "channels_checked": 0,
         "channels_skipped": 0,
         "posts_new": 0,
+        "prefiltered": 0,
         "ai_calls": 0,
         "ai_errors": 0,
         "deals_sent": 0,
@@ -214,6 +215,7 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
         active_users = db.get_active_users()
         if not active_users:
             logger.info("Нет активных пользователей — пропускаю цикл сканирования.")
+            stats["no_active_users"] = 1
             return stats
 
         active_banks = db.get_active_bank_keys()
@@ -269,6 +271,7 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                 passed, reason, _ = prefilter_post(post["text"], ch_bank, active_banks)
                 if not passed:
                     db.mark_post_seen(uname, pid)
+                    stats["prefiltered"] += 1
                     db.inc_stat("posts_prefiltered")
                     logger.debug("Отсеян @%s/%s (%s)", uname, pid, reason)
                     continue
@@ -339,6 +342,38 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
         return stats
     finally:
         _scan_lock.release()
+
+
+def run_manual_scan_async(
+    db: Database,
+    gc: GigaChatClient,
+    api: MaxBotAPI,
+    chat_id: Optional[int],
+    user_id: int,
+) -> None:
+    stats = scan_once(db, gc, api)
+    if stats.get("skipped_busy"):
+        report = "⏳ Проверка каналов уже идёт прямо сейчас — дождись завершения текущего цикла."
+    elif stats.get("no_active_users"):
+        report = "⏸ Проверка пропущена: все пользователи сейчас на паузе."
+    else:
+        report = (
+            f"✅ **Проверка каналов завершена**\n\n"
+            f"📡 Проверено каналов: {stats['channels_checked']} (спящих: {stats['channels_skipped']})\n"
+            f"🆕 Новых постов: {stats['posts_new']}\n"
+            f"🧹 Отсеяно кодом: {stats['prefiltered']}\n"
+            f"🤖 Проверено GigaChat (ок / ошибок): {stats['ai_calls']} / {stats['ai_errors']}\n"
+            f"🔥 Отправлено акций: {stats['deals_sent']}"
+        )
+    try:
+        api.send_message(
+            text=report,
+            chat_id=chat_id,
+            user_id=None if chat_id else user_id,
+            buttons=[[cb_btn("⬅️ В админку", "admin:menu")]],
+        )
+    except Exception as exc:
+        logger.warning("Не удалось отправить отчёт ручного скана: %s", exc)
 
 
 def scanner_loop(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> None:
@@ -551,8 +586,12 @@ def handle_text_or_start(
             return
 
         if command == "/scan":
-            api.send_message("🔄 Запускаю внеочередную проверку каналов...", chat_id=chat_id)
-            threading.Thread(target=scan_once, args=(db, gc, api), daemon=True).start()
+            api.send_message("🔄 Запускаю внеочередную проверку каналов. Как закончу — пришлю отчёт сюда.", chat_id=chat_id)
+            threading.Thread(
+                target=run_manual_scan_async,
+                args=(db, gc, api, chat_id, user_id),
+                daemon=True,
+            ).start()
             return
 
     menu_text, buttons = build_main_menu(user)
@@ -582,7 +621,6 @@ def handle_callback(
         return
 
     def reply(text: str, buttons: Optional[list[list[dict[str, str]]]] = None, toast: Optional[str] = None):
-        # Штатный способ MAX: обновляем сообщение и закрываем callback одним запросом
         try:
             api.answer_callback(
                 callback_id=callback_id,
@@ -699,8 +737,17 @@ def handle_callback(
             return
 
         if payload == "admin:scan":
-            threading.Thread(target=scan_once, args=(db, gc, api), daemon=True).start()
-            api.answer_callback(callback_id, notification="Проверка каналов запущена!")
+            api.answer_callback(callback_id, notification="Проверка запущена")
+            api.send_message(
+                "🔄 Запустил внеочередную проверку каналов. Как закончу — пришлю отчёт сюда.",
+                chat_id=chat_id,
+                user_id=None if chat_id else user_id,
+            )
+            threading.Thread(
+                target=run_manual_scan_async,
+                args=(db, gc, api, chat_id, user_id),
+                daemon=True,
+            ).start()
             return
 
         if payload.startswith("approve:"):
