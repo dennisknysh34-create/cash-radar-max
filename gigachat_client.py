@@ -15,8 +15,8 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
 
 OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
-CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
-BALANCE_URL = "https://gigachat.devices.sberbank.ru/api/v1/balance"
+CHAT_URL = "https://api.giga.chat/v1/chat/completions"
+BALANCE_URL = "https://api.giga.chat/v1/balance"
 
 SYSTEM_PROMPT = f"""Ты — строгий фильтр выгодных акций и скидок для личного бота.
 Тебе дают текст публичного поста из Telegram-канала. Оцени, действительно ли это стоящая выгода.
@@ -54,7 +54,6 @@ class GigaChatClient:
         cooldown_sec: float = 15.0,
         verify=False,
     ):
-        # Убираем случайный префикс Basic, если пользователь вставил ключ с ним
         cleaned = credentials.strip()
         if cleaned.lower().startswith("basic "):
             cleaned = cleaned[6:].strip()
@@ -121,7 +120,6 @@ class GigaChatClient:
         channel: str,
         channel_bank_key: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        """Однопоточный вызов с очередью и кулдауном под лимиты бесплатного тарифа."""
         if not self.credentials:
             logger.error("GIGACHAT_CREDENTIALS не задан")
             return None
@@ -195,7 +193,6 @@ class GigaChatClient:
         }
 
     def get_balance(self) -> str:
-        """Возвращает остаток токенов по моделям для команды /status."""
         if not self.credentials:
             return "ключ не задан"
         with self._lock:
