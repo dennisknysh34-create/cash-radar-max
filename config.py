@@ -20,8 +20,8 @@ def _parse_ssl_verify():
     return raw in ("1", "true", "yes", "on")
 
 
-# --- MAX Bot API ---
-MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "").strip()
+# --- MAX Bot API (автоматически читает BOT_TOKEN из поля Bot Token на Bothost) ---
+MAX_BOT_TOKEN = (os.getenv("MAX_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 MAX_API_BASE_URL = os.getenv("MAX_API_BASE_URL", "https://platform-api2.max.ru").rstrip("/")
 
 # --- GigaChat API (GIGACHAT_API_PERS) ---
@@ -66,7 +66,6 @@ BANKS = {
     "other": "Другие банки / СБП",
 }
 
-# По умолчанию Альфа и Яндекс Пэй выключены — их каналы не парсятся, пока кто-то не включит
 DEFAULT_USER_BANKS = [
     "tbank",
     "sber",
@@ -89,16 +88,13 @@ CATEGORIES = {
     "other": "📦 Прочее",
 }
 
-# Стартовые каналы: (username без @, bank_key или None для общих агрегаторов)
 DEFAULT_CHANNELS = [
-    # Общие агрегаторы
     ("moscowpan_cashback", None),
     ("pepperru", None),
     ("nahalyavu", None),
     ("Poblat", None),
     ("bespiatno", None),
     ("skidki", None),
-    # Каналы банков и сетей (ленивый парсинг: читаются, только если выбраны хотя бы у 1 юзера)
     ("tbank", "tbank"),
     ("sberbank", "sber"),
     ("sber_spasibo", "sber"),
@@ -111,7 +107,6 @@ DEFAULT_CHANNELS = [
     ("AlfaBank", "alfa"),
 ]
 
-# Ключевые слова для определения банка/сети в тексте поста
 BANK_KEYWORDS = {
     "tbank": ["т-банк", "тбанк", "тинькофф", "тиньк", "t-bank", "tbank", "кэшбэк дня"],
     "sber": ["сбербанк", "сберспасибо", "сберпрайм", "сберпэй", "sberpay", "сбера", "в сбере", "сбер "],
