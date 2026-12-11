@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 CHAT_URL = "https://api.giga.chat/v1/chat/completions"
 BALANCE_URL = "https://api.giga.chat/v1/balance"
+MODELS_URL = "https://api.giga.chat/v1/models"
 
 SYSTEM_PROMPT = f"""Ты — строгий фильтр выгодных акций и скидок для личного бота.
 Тебе дают текст публичного поста из Telegram-канала. Оцени, действительно ли это стоящая выгода.
@@ -50,7 +51,7 @@ class GigaChatClient:
         self,
         credentials: str,
         scope: str = "GIGACHAT_API_PERS",
-        model: str = "GigaChat",
+        model: str = "GigaChat-2",
         cooldown_sec: float = 15.0,
         verify=False,
     ):
@@ -99,6 +100,21 @@ class GigaChatClient:
         expires_ms = data.get("expires_at", 0)
         self._token_expires_at = (expires_ms / 1000.0) if expires_ms else (now + 1700)
         return self._access_token
+
+    def _fetch_models_unlocked(self, token: str) -> list[str]:
+        try:
+            resp = requests.get(
+                MODELS_URL,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                timeout=15,
+                verify=self.verify,
+            )
+            if not resp.ok:
+                return []
+            items = resp.json().get("data", [])
+            return [str(m.get("id")) for m in items if m.get("id")]
+        except Exception:
+            return []
 
     def _wait_cooldown(self) -> None:
         elapsed = time.time() - self._last_call_at
@@ -186,13 +202,20 @@ class GigaChatClient:
                 return None
 
     def test_connection(self) -> str:
-        """Быстрая проверка работоспособности выбранной модели GigaChat."""
+        """Проверка выбранной модели и вывод точного списка доступных моделей на ключе."""
         if not self.credentials:
             return "❌ GIGACHAT_CREDENTIALS не задан."
 
         with self._lock:
             try:
                 token = self._get_token()
+                available = self._fetch_models_unlocked(token)
+                models_line = (
+                    f"\n\nДоступные модели на ключе:\n`{', '.join(available)}`"
+                    if available
+                    else ""
+                )
+
                 payload = {
                     "model": self.model,
                     "temperature": 0.0,
@@ -216,7 +239,7 @@ class GigaChatClient:
                 if not resp.ok:
                     err = f"HTTP {resp.status_code}: {resp.text[:300]}"
                     self.last_error = err
-                    return f"❌ Ошибка модели `{self.model}`:\n`{err}`"
+                    return f"❌ Ошибка модели `{self.model}`:\n`{err}`{models_line}"
 
                 data = resp.json()
                 reply_text = data["choices"][0]["message"]["content"].strip()
@@ -228,7 +251,7 @@ class GigaChatClient:
                     f"✅ **GigaChat отвечает штатно**\n"
                     f"Модель: `{self.model}`\n"
                     f"Ответ: `{reply_text}`\n"
-                    f"Потрачено токенов: {tokens}"
+                    f"Потрачено токенов: {tokens}{models_line}"
                 )
             except Exception as exc:
                 self.last_error = str(exc)[:250]
