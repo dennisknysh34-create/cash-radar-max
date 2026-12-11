@@ -68,6 +68,9 @@ class GigaChatClient:
         self._token_expires_at: float = 0.0
         self._last_call_at: float = 0.0
 
+        self.last_error: str = "нет"
+        self.last_tokens: int = 0
+
     def _get_token(self) -> str:
         now = time.time()
         if self._access_token and now < (self._token_expires_at - 90):
@@ -86,7 +89,11 @@ class GigaChatClient:
             timeout=20,
             verify=self.verify,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            err = f"OAuth HTTP {resp.status_code}: {resp.text[:250]}"
+            self.last_error = err
+            logger.error("Ошибка OAuth GigaChat: %s", err)
+            resp.raise_for_status()
         data = resp.json()
         self._access_token = data["access_token"]
         expires_ms = data.get("expires_at", 0)
@@ -121,7 +128,8 @@ class GigaChatClient:
         channel_bank_key: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         if not self.credentials:
-            logger.error("GIGACHAT_CREDENTIALS не задан")
+            self.last_error = "GIGACHAT_CREDENTIALS не задан"
+            logger.error(self.last_error)
             return None
 
         with self._lock:
@@ -153,17 +161,78 @@ class GigaChatClient:
                     verify=self.verify,
                 )
                 self._last_call_at = time.time()
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
+                if not resp.ok:
+                    err = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                    self.last_error = err
+                    logger.error("Ошибка GigaChat chat (%s): %s", self.model, err)
+                    return None
+
+                data = resp.json()
+                usage = data.get("usage") or {}
+                self.last_tokens = int(usage.get("total_tokens", 0))
+                content = data["choices"][0]["message"]["content"]
                 parsed = self._extract_json(content)
                 if not parsed:
+                    self.last_error = f"невалидный JSON: {content[:150]}"
                     logger.warning("GigaChat вернул невалидный JSON: %s", content[:300])
                     return None
+
+                self.last_error = "нет"
                 return self._normalize_result(parsed, channel_bank_key)
             except Exception as exc:
                 self._last_call_at = time.time()
+                self.last_error = str(exc)[:250]
                 logger.exception("Ошибка вызова GigaChat: %s", exc)
                 return None
+
+    def test_connection(self) -> str:
+        """Быстрая проверка работоспособности выбранной модели GigaChat."""
+        if not self.credentials:
+            return "❌ GIGACHAT_CREDENTIALS не задан."
+
+        with self._lock:
+            try:
+                token = self._get_token()
+                payload = {
+                    "model": self.model,
+                    "temperature": 0.0,
+                    "max_tokens": 20,
+                    "messages": [
+                        {"role": "user", "content": "Ответь ровно одним словом: ОК"},
+                    ],
+                }
+                resp = requests.post(
+                    CHAT_URL,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    json=payload,
+                    timeout=25,
+                    verify=self.verify,
+                )
+                self._last_call_at = time.time()
+                if not resp.ok:
+                    err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    self.last_error = err
+                    return f"❌ Ошибка модели `{self.model}`:\n`{err}`"
+
+                data = resp.json()
+                reply_text = data["choices"][0]["message"]["content"].strip()
+                usage = data.get("usage") or {}
+                tokens = int(usage.get("total_tokens", 0))
+                self.last_tokens = tokens
+                self.last_error = "нет"
+                return (
+                    f"✅ **GigaChat отвечает штатно**\n"
+                    f"Модель: `{self.model}`\n"
+                    f"Ответ: `{reply_text}`\n"
+                    f"Потрачено токенов: {tokens}"
+                )
+            except Exception as exc:
+                self.last_error = str(exc)[:250]
+                return f"❌ Исключение при запросе к `{self.model}`:\n`{exc}`"
 
     @staticmethod
     def _normalize_result(
