@@ -7,9 +7,16 @@ from typing import Any, Optional
 
 from config import (
     ADMIN_IDS,
+    AI_PROVIDER,
     ALLOWED_USERS,
     BANKS,
     CATEGORIES,
+    CLOUDRU_API_KEY,
+    CLOUDRU_BASE_URL,
+    CLOUDRU_COOLDOWN_SEC,
+    CLOUDRU_MAX_TOKENS,
+    CLOUDRU_MODEL,
+    CLOUDRU_TIMEOUT_SEC,
     DB_PATH,
     DEAL_TYPES,
     DEDUP_HOURS,
@@ -127,7 +134,7 @@ def build_admin_menu() -> tuple[str, list[list[dict[str, str]]]]:
     )
     buttons = [
         [cb_btn("📊 Статус и токены", "admin:status")],
-        [cb_btn("🧪 Тест GigaChat", "admin:test_ai")],
+        [cb_btn("🧪 Тест ИИ", "admin:test_ai")],
         [cb_btn("📡 Список каналов", "admin:channels")],
         [cb_btn("👥 Пользователи", "admin:users")],
         [cb_btn("🔄 Проверить каналы сейчас", "admin:scan")],
@@ -157,7 +164,7 @@ def user_matches_deal(user: dict[str, Any], deal: dict[str, Any]) -> bool:
     return True
 
 
-def format_deal_card(deal: dict[str, Any], channel: str) -> str:
+def format_deal_card(deal: dict[str, Any], channel: str, for_admin: bool = False) -> str:
     type_label = DEAL_TYPES.get(deal["deal_type"], deal["deal_type"])
     bank_label = BANKS.get(deal["bank"], "")
     cat_label = "🌐 Любые покупки" if deal["category"] == "universal" else CATEGORIES.get(deal["category"], "")
@@ -166,15 +173,32 @@ def format_deal_card(deal: dict[str, Any], channel: str) -> str:
     if deal["bank"] != "other" and bank_label:
         header += f" • {bank_label}"
 
+    footer = f"Категория: {cat_label}"
+    if for_admin:
+        footer += f" | Источник: @{channel}"
+
     lines = [
         f"**{deal['title']}**",
         f"_{header}_",
         "",
         deal["summary"],
         "",
-        f"Категория: {cat_label} | Источник: @{channel}",
+        footer,
     ]
     return "\n".join(lines)
+
+
+def build_deal_buttons(
+    deal: dict[str, Any],
+    post_url: str,
+    for_admin: bool = False,
+) -> Optional[list[list[dict[str, str]]]]:
+    buttons: list[list[dict[str, str]]] = []
+    if deal.get("deal_url"):
+        buttons.append([link_btn("🛒 Перейти к акции", deal["deal_url"])])
+    if for_admin and post_url:
+        buttons.append([link_btn("🔗 Оригинал в TG (админ)", post_url)])
+    return buttons or None
 
 
 def send_to_user(
@@ -182,6 +206,7 @@ def send_to_user(
     user: dict[str, Any],
     text: str,
     buttons: Optional[list[list[dict[str, str]]]] = None,
+    image_attachment: Optional[dict[str, Any]] = None,
 ) -> bool:
     try:
         api.send_message(
@@ -189,6 +214,7 @@ def send_to_user(
             chat_id=user.get("chat_id"),
             user_id=None if user.get("chat_id") else user["user_id"],
             buttons=buttons,
+            image_attachment=image_attachment,
         )
         return True
     except Exception as exc:
@@ -283,7 +309,12 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                 ai_calls_this_cycle += 1
                 db.mark_post_seen(uname, pid)
 
-                deal = gc.analyze_post(post["text"], uname, ch_bank)
+                deal = gc.analyze_post(
+                    post_text=post["text"],
+                    channel=uname,
+                    channel_bank_key=ch_bank,
+                    links=post.get("links"),
+                )
                 if deal is None:
                     stats["ai_errors"] += 1
                     db.inc_stat("posts_ai_errors")
@@ -317,14 +348,22 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                 )
                 db.inc_stat("deals_found")
 
-                card_text = format_deal_card(deal, uname)
-                card_buttons = [[link_btn("🔗 Открыть оригинал поста", post["post_url"])]]
+                matched_users = [u for u in active_users if user_matches_deal(u, deal)]
+                if not matched_users:
+                    continue
+
+                # Загружаем картинку один раз на всю рассылку этой акции
+                image_attachment = None
+                if post.get("image_url"):
+                    image_attachment = api.upload_image_from_url(post["image_url"])
 
                 delivered = 0
-                for user in active_users:
-                    if user_matches_deal(user, deal):
-                        if send_to_user(api, user, card_text, card_buttons):
-                            delivered += 1
+                for user in matched_users:
+                    adm = is_admin(user["user_id"])
+                    card_text = format_deal_card(deal, uname, for_admin=adm)
+                    card_buttons = build_deal_buttons(deal, post["post_url"], for_admin=adm)
+                    if send_to_user(api, user, card_text, card_buttons, image_attachment=image_attachment):
+                        delivered += 1
 
                 if delivered > 0:
                     stats["deals_sent"] += 1
@@ -362,7 +401,7 @@ def run_manual_scan_async(
             f"📡 Проверено каналов: {stats['channels_checked']} (спящих: {stats['channels_skipped']})\n"
             f"🆕 Новых постов: {stats['posts_new']}\n"
             f"🧹 Отсеяно кодом: {stats['prefiltered']}\n"
-            f"🤖 Проверено GigaChat (ок / ошибок): {stats['ai_calls']} / {stats['ai_errors']}\n"
+            f"🤖 Проверено ИИ (ок / ошибок): {stats['ai_calls']} / {stats['ai_errors']}\n"
             f"🔥 Отправлено акций: {stats['deals_sent']}"
         )
     try:
@@ -403,14 +442,14 @@ def build_status_text(db: Database, gc: GigaChatClient) -> str:
         f"🏦 Активные банки/сети: {banks_str}\n\n"
         f"🔎 Просмотрено постов: {st['posts_scanned']}\n"
         f"🧹 Отсеяно кодом (до ИИ): {st['posts_prefiltered']}\n"
-        f"🤖 Проверено GigaChat (ок / ошибок): {st['posts_ai_checked']} / {ai_errors}\n"
+        f"🤖 Проверено ИИ (ок / ошибок): {st['posts_ai_checked']} / {ai_errors}\n"
         f"🔥 Найдено годных акций: {st['deals_found']}\n\n"
-        f"🧠 Модель: `{GIGACHAT_MODEL}`\n"
+        f"🧠 Провайдер / модель: `{gc.provider}` / `{gc.active_model}`\n"
         f"📝 Последний вердикт ИИ: {last_ai_verdict}\n"
         f"❗ Последняя ошибка ИИ: {last_ai_err}\n\n"
         f"🕒 Последний скан: {st['last_scan_at']}\n"
         f"⚠️ Ошибки скана: {st['last_scan_error']}\n"
-        f"🪙 Токены GigaChat: {balance}"
+        f"🪙 Баланс / тариф:\n{balance}"
     )
 
 
@@ -520,7 +559,10 @@ def handle_text_or_start(
             return
 
         if command == "/test_ai":
-            api.send_message("🧪 Проверяю связь с GigaChat...", chat_id=chat_id)
+            api.send_message(
+                f"🧪 Проверяю связь с ИИ (`{gc.provider}` / `{gc.active_model}`), подожди немного...",
+                chat_id=chat_id,
+            )
             threading.Thread(target=run_ai_test_async, args=(api, gc, chat_id, user_id), daemon=True).start()
             return
 
@@ -705,7 +747,12 @@ def handle_callback(
             return
 
         if payload == "admin:test_ai":
-            api.answer_callback(callback_id, notification="Проверяю GigaChat...")
+            api.answer_callback(callback_id, notification="Проверяю ИИ...")
+            api.send_message(
+                f"🧪 Проверяю связь с ИИ (`{gc.provider}` / `{gc.active_model}`), подожди немного...",
+                chat_id=chat_id,
+                user_id=None if chat_id else user_id,
+            )
             threading.Thread(target=run_ai_test_async, args=(api, gc, chat_id, user_id), daemon=True).start()
             return
 
@@ -817,6 +864,13 @@ def main() -> None:
     db.seed_defaults(DEFAULT_CHANNELS, ADMIN_IDS, ALLOWED_USERS)
 
     gc = GigaChatClient(
+        provider=AI_PROVIDER,
+        cloudru_api_key=CLOUDRU_API_KEY,
+        cloudru_model=CLOUDRU_MODEL,
+        cloudru_base_url=CLOUDRU_BASE_URL,
+        cloudru_cooldown_sec=CLOUDRU_COOLDOWN_SEC,
+        cloudru_timeout_sec=CLOUDRU_TIMEOUT_SEC,
+        cloudru_max_tokens=CLOUDRU_MAX_TOKENS,
         credentials=GIGACHAT_CREDENTIALS,
         scope=GIGACHAT_SCOPE,
         model=GIGACHAT_MODEL,
@@ -827,7 +881,7 @@ def main() -> None:
 
     try:
         me = api.get_me()
-        logger.info("Бот подключён к MAX: %s", me.get("name") or me)
+        logger.info("Бот подключён к MAX: %s (ИИ: %s / %s)", me.get("name") or me, gc.provider, gc.active_model)
     except Exception as exc:
         logger.error("Не удалось выполнить /me в MAX API (проверь токен и MAX_API_BASE_URL): %s", exc)
 
