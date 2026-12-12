@@ -3,10 +3,6 @@ from typing import Optional
 
 from config import BANK_KEYWORDS
 
-# Стоп-слова, которые всегда отсекаем до обращения к ИИ
-# (кредитки НЕ режем жёстко на уровне всего поста, потому что агрегаторы
-# иногда приклеивают рефералку в конец годного поста про 100% кэшбэк —
-# их вычистит ИИ-редактор, но откровенный спам и займы режем сразу)
 HARD_STOP_PHRASES = [
     "микрозайм",
     "займ без процентов",
@@ -76,6 +72,15 @@ PRICE_ERROR_TRIGGERS = [
     "бесплатно",
 ]
 
+PRICE_COMPARE_TRIGGERS = [
+    "вместо ",
+    "везде:",
+    "везде ",
+    "обычная цена",
+    "старая цена",
+    "в других магазинах",
+]
+
 CASHBACK_TRIGGERS = ["кэшбэк", "кешбэк", "кэшбек", "кешбек", "кэш до", "вернём", "вернем"]
 PROMO_TRIGGERS = ["промокод", "по коду", "с кодом", "код:", "промо:", "купон"]
 
@@ -90,7 +95,8 @@ def detect_banks(text: str) -> set[str]:
 
 
 def _extract_percents(text: str) -> list[int]:
-    matches = re.findall(r"(?<!\d)(\d{1,3})\s*%", text)
+    # Игнорируем дробные проценты вроде 2.5% или 3,2% (жирность, состав и т.д.)
+    matches = re.findall(r"(?<![\d.,])(\d{1,3})\s*%", text)
     return [int(m) for m in matches if 1 <= int(m) <= 100]
 
 
@@ -151,6 +157,7 @@ def prefilter_post(
         return False, f"inactive_banks:{','.join(sorted(detected))}", detected
 
     has_price_error = any(tr in low for tr in PRICE_ERROR_TRIGGERS)
+    has_price_compare = any(tr in low for tr in PRICE_COMPARE_TRIGGERS)
     has_cashback = any(tr in low for tr in CASHBACK_TRIGGERS)
     has_promo = any(tr in low for tr in PROMO_TRIGGERS)
     percents = _extract_percents(low)
@@ -161,17 +168,19 @@ def prefilter_post(
         if not (has_cashback and max_pct is not None and max_pct >= 50):
             return False, "first_order_only", detected
 
-    # 5. Кэшбэк меньше 50% — сразу в корзину
-    if has_cashback and not has_price_error and max_pct is not None and max_pct < 50:
+    # 5. Кэшбэк меньше 50% (если нет сравнения старой/новой цены и бага цены) — сразу в корзину
+    if has_cashback and not has_price_error and not has_price_compare and max_pct is not None and max_pct < 50:
         if "1000 за 1000" not in low and "полную стоимость" not in low:
             return False, f"low_cashback:{max_pct}%", detected
 
-    # 6. Промокод или обычная скидка с явным максимумом < 30% (без кэшбэка 50%+ и без бага цены)
-    if not has_price_error and not (has_cashback and (max_pct is None or max_pct >= 50)):
+    # 6. Мелкие промокоды и скидки (< 25-30%), включая посты вида "-10%" без слова "скидка"
+    if not has_price_error and not has_price_compare and not (has_cashback and (max_pct is None or max_pct >= 50)):
         if has_promo and max_pct is not None and max_pct < 25:
             return False, f"low_promo:{max_pct}%", detected
         if "скидк" in low and max_pct is not None and max_pct < 30:
             return False, f"low_discount:{max_pct}%", detected
+        if max_pct is not None and 5 <= max_pct < 25 and "бесплатн" not in low:
+            return False, f"low_percent:{max_pct}%", detected
 
     # 7. Точная арифметика для одиночного товара «за X ₽ (везде: Y ₽)» — режем ниже 35%
     if not has_price_error and not (has_cashback and max_pct is not None and max_pct >= 50):
@@ -190,12 +199,37 @@ def prefilter_post(
 
 def _tokenize(text: str) -> set[str]:
     words = re.findall(r"[a-zа-яё0-9]{3,}", text.lower())
-    stop = {"акция", "скидка", "кэшбэк", "кешбэк", "рублей", "бесплатно", "промокод", "только", "сегодня"}
+    stop = {
+        "акция",
+        "акции",
+        "скидка",
+        "скидки",
+        "кэшбэк",
+        "кешбэк",
+        "кэшбэка",
+        "рублей",
+        "бесплатно",
+        "промокод",
+        "промокоды",
+        "только",
+        "сегодня",
+        "товары",
+        "товар",
+        "выгодные",
+        "цены",
+        "цена",
+        "магазине",
+    }
     return {w for w in words if w not in stop}
 
 
-def is_duplicate_deal(title: str, bank_key: str, recent_deals: list[dict]) -> bool:
-    """Антидубль между каналами за последние N часов."""
+def is_duplicate_deal(
+    title: str,
+    bank_key: str,
+    recent_deals: list[dict],
+    deal_type: str = "",
+) -> bool:
+    """Антидубль между каналами за последние N часов (Jaccard + коэффициент перекрытия)."""
     new_tokens = _tokenize(title)
     if not new_tokens:
         return False
@@ -204,12 +238,27 @@ def is_duplicate_deal(title: str, bank_key: str, recent_deals: list[dict]) -> bo
         old_tokens = _tokenize(deal.get("title", ""))
         if not old_tokens:
             continue
-        inter = len(new_tokens & old_tokens)
-        union = len(new_tokens | old_tokens)
-        similarity = inter / union if union else 0.0
 
-        threshold = 0.45 if (bank_key != "other" and deal.get("bank_key") == bank_key) else 0.60
-        if similarity >= threshold:
-            return True
+        inter = len(new_tokens & old_tokens)
+        if inter == 0:
+            continue
+
+        union = len(new_tokens | old_tokens)
+        min_len = min(len(new_tokens), len(old_tokens))
+        jaccard = inter / union if union else 0.0
+        overlap = inter / min_len if min_len else 0.0
+
+        same_bank = bank_key != "other" and deal.get("bank_key") == bank_key
+        same_type = bool(deal_type) and deal.get("deal_type") == deal_type
+
+        if same_bank:
+            if jaccard >= 0.40 or (inter >= 3 and overlap >= 0.65):
+                return True
+        elif same_type:
+            if jaccard >= 0.50 or (inter >= 3 and overlap >= 0.70):
+                return True
+        else:
+            if jaccard >= 0.60 or (inter >= 3 and overlap >= 0.75):
+                return True
 
     return False
