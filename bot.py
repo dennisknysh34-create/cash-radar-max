@@ -192,13 +192,22 @@ def build_deal_buttons(
     deal: dict[str, Any],
     post_url: str,
     for_admin: bool = False,
-) -> Optional[list[list[dict[str, str]]]]:
+) -> list[list[dict[str, str]]]:
     buttons: list[list[dict[str, str]]] = []
     if deal.get("deal_url"):
         buttons.append([link_btn("🛒 Перейти к акции", deal["deal_url"])])
     if for_admin and post_url:
         buttons.append([link_btn("🔗 Оригинал в TG (админ)", post_url)])
-    return buttons or None
+    if for_admin:
+        buttons.append(
+            [
+                cb_btn("⚙️ Меню", "menu:new"),
+                cb_btn("🛠 Админка", "admin:new"),
+            ]
+        )
+    else:
+        buttons.append([cb_btn("⚙️ Меню и фильтры", "menu:new")])
+    return buttons
 
 
 def send_to_user(
@@ -334,7 +343,7 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                 db.set_meta("last_ai_verdict", f"@{uname}/{pid} — ПРИНЯТ: {deal['title']} [{gc.last_tokens} ток.]")
 
                 recent_deals = db.get_recent_deals(hours=DEDUP_HOURS)
-                if is_duplicate_deal(deal["title"], deal["bank"], recent_deals):
+                if is_duplicate_deal(deal["title"], deal["bank"], recent_deals, deal_type=deal["deal_type"]):
                     logger.info("Дубль акции пропущен: %s", deal["title"])
                     continue
 
@@ -352,9 +361,9 @@ def scan_once(db: Database, gc: GigaChatClient, api: MaxBotAPI) -> dict[str, int
                 if not matched_users:
                     continue
 
-                # Загружаем картинку один раз на всю рассылку этой акции
+                # Прикрепляем картинку, только если пост не является сборной солянкой из разных акций
                 image_attachment = None
-                if post.get("image_url"):
+                if post.get("image_url") and deal.get("use_post_image", True):
                     image_attachment = api.upload_image_from_url(post["image_url"])
 
                 delivered = 0
@@ -448,8 +457,8 @@ def build_status_text(db: Database, gc: GigaChatClient) -> str:
         f"📝 Последний вердикт ИИ: {last_ai_verdict}\n"
         f"❗ Последняя ошибка ИИ: {last_ai_err}\n\n"
         f"🕒 Последний скан: {st['last_scan_at']}\n"
-        f"⚠️ Ошибки скана: {st['last_scan_error']}\n"
-        f"🪙 Баланс / тариф:\n{balance}"
+        f"⚠️ Ошибки скана: {st['last_scan_error']}\n\n"
+        f"🪙 **Баланс / тариф:**\n{balance}"
     )
 
 
@@ -688,6 +697,13 @@ def handle_callback(
             except Exception:
                 pass
 
+    # Открытие нового меню в самом низу чата без затирания карточки акции
+    if payload == "menu:new":
+        api.answer_callback(callback_id, notification="Меню открыто")
+        t, b = build_main_menu(user)
+        api.send_message(t, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=b)
+        return
+
     if payload == "menu:main":
         t, b = build_main_menu(user)
         reply(t, b)
@@ -735,6 +751,12 @@ def handle_callback(
     if payload.startswith(("admin:", "approve:", "reject:")):
         if not is_admin(user_id):
             api.answer_callback(callback_id, notification="Только для администратора")
+            return
+
+        if payload == "admin:new":
+            api.answer_callback(callback_id, notification="Админка открыта")
+            t, b = build_admin_menu()
+            api.send_message(t, chat_id=chat_id, user_id=None if chat_id else user_id, buttons=b)
             return
 
         if payload == "admin:menu":
