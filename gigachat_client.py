@@ -37,10 +37,12 @@ SYSTEM_PROMPT = f"""Ты — строгий редактор и фильтр в�
 - мелкие повседневные скидки 10-35%.
 
 ПРАВИЛА РЕДАКТУРЫ (если is_worthy = true):
-- Если в одном посте склеены годная акция (например, 100% кэшбэк Т-Банка) и лишний мусор (рефералка на кредитку, подарки в другом магазине, реклама канала) — ОСТАВЛЯЙ ТОЛЬКО ГОДНУЮ АКЦИЮ, всё лишнее полностью вырезай.
-- ОБЯЗАТЕЛЬНО сохраняй все важные детали из оригинала: конкретные названия товаров, цены (новая и старая), лимиты кэшбэка (например, «до 80 ₽», «до 700 ₽»), промокоды, сроки действия («до конца дня»), и ЧЁТКУЮ инструкцию, куда зайти (например: «Откройте приложение Т-Банка → раздел «Кэшбэк дня» и «Товары с кэшбэком»»).
-- Пиши простым, чистым русским языком в виде аккуратных коротких пунктов (можно с маркированным списком «• »), без воды и без упоминаний Telegram-каналов.
+- Если в одном посте склеены годная акция (например, 100% кэшбэк Т-Банка или 40% на анализы) и лишние предложения (рефералка на кредитку, подарки в другом магазине, реклама, слабые промокоды) — ОСТАВЛЯЙ ТОЛЬКО ГОДНУЮ АКЦИЮ, всё лишнее молча вырезай.
+- НИКОГДА не пиши в summary о том, что ты вырезал из поста, что не прошло фильтр или не соответствует порогу выгоды (никаких фраз вроде «остальные промокоды не учитываются», «не проходят порог»). Пиши ТОЛЬКО про саму годную акцию, как живой редактор для читателей.
+- ОБЯЗАТЕЛЬНО сохраняй все важные детали выбранной акции: конкретные названия товаров, цены (новая и старая), лимиты кэшбэка (например, «до 80 ₽», «до 700 ₽»), промокоды, сроки действия («до конца дня»), и ЧЁТКУЮ инструкцию, куда зайти (например: «Откройте приложение Т-Банка → раздел «Кэшбэк дня» и «Товары с кэшбэком»»).
+- Пиши простым, чистым русским языком в виде аккуратных коротких пунктов (можно с «• »), без воды и без упоминаний Telegram-каналов.
 - В поле deal_url выбери ОДНУ самую прямую ссылку на сам товар/магазин/акцию из переданного списка ссылок. НЕ бери рефералки на оформление карт/кредиток и рекламные ссылки. Если это акция внутри приложения банка (или подходящей прямой ссылки нет) — оставь deal_url пустой строкой "".
+- В поле use_post_image ставь false, если исходный пост — это сборная солянка из нескольких РАЗНЫХ несвязанных акций/магазинов (чтобы не прикрепить чужую картинку к выбранной акции). Если весь пост посвящён одной этой акции (или одному банку) — ставь true.
 
 Верни СТРОГО валидный JSON без пояснений снаружи:
 {{
@@ -51,6 +53,7 @@ SYSTEM_PROMPT = f"""Ты — строгий редактор и фильтр в�
   "title": "Короткий понятный заголовок до 85 символов",
   "summary": "Полноценный отредактированный текст акции с цифрами, лимитами, сроками и шагами, что делать (до 900 символов)",
   "deal_url": "https://... или пустая строка",
+  "use_post_image": true или false,
   "reject_reason": "короткая причина отказа с расчётом процента, если is_worthy=false, иначе пустая строка"
 }}
 """
@@ -149,7 +152,6 @@ class GigaChatClient:
 
     @staticmethod
     def _strip_thinking(raw_text: str) -> str:
-        # Убираем возможные блоки рассуждений <think>...</think> у reasoning-моделей
         cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE)
         return cleaned.strip()
 
@@ -175,7 +177,6 @@ class GigaChatClient:
         temperature: float = 0.1,
         max_tokens: Optional[int] = None,
     ) -> tuple[Optional[str], int, Optional[str]]:
-        """Выполняет запрос к активному провайдеру. Возвращает (content, total_tokens, error)."""
         if self.provider == "cloudru":
             if not self.cloudru_api_key:
                 return None, 0, "CLOUDRU_API_KEY не задан"
@@ -310,12 +311,10 @@ class GigaChatClient:
             return []
 
     def test_connection(self) -> str:
-        """Быстрая проверка выбранного ИИ-провайдера и модели."""
         with self._lock:
             try:
                 t0 = time.time()
                 messages = [{"role": "user", "content": "Ответь ровно одним словом: ОК"}]
-                # Для reasoning-моделей на Cloud.ru даём запас токенов под размышления
                 test_max_tokens = 600 if self.provider == "cloudru" else 30
                 content, tokens, err = self._chat_request_unlocked(
                     messages=messages,
@@ -328,9 +327,9 @@ class GigaChatClient:
                 if self.provider == "cloudru" and len(available) > 12:
                     gc_models = [m for m in available if "giga" in m.lower()]
                     models_line = (
-                        f"\n\nGigaChat на Cloud.ru ({len(available)} всего):\n`{', '.join(gc_models[:10])}`"
+                        f"\n\nGigaChat в Cloud ({len(available)} всего):\n`{', '.join(gc_models[:10])}`"
                         if gc_models
-                        else f"\n\nВсего моделей на Cloud.ru: {len(available)}"
+                        else f"\n\nВсего моделей в Cloud: {len(available)}"
                     )
                 elif available:
                     models_line = f"\n\nДоступные модели:\n`{', '.join(available)}`"
@@ -379,7 +378,6 @@ class GigaChatClient:
             category = "other"
 
         raw_url = str(data.get("deal_url", "")).strip()
-        # Защита от выдуманных ссылок: пропускаем только реальный URL из исходного поста
         deal_url = raw_url if (raw_url.startswith(("http://", "https://")) and raw_url in allowed_urls) else ""
 
         return {
@@ -390,14 +388,15 @@ class GigaChatClient:
             "title": str(data.get("title", "")).strip()[:100],
             "summary": str(data.get("summary", "")).strip()[:1200],
             "deal_url": deal_url,
+            "use_post_image": bool(data.get("use_post_image", True)),
             "reject_reason": str(data.get("reject_reason", "")).strip()[:160],
         }
 
     def get_balance(self) -> str:
-        """Показывает тариф Cloud.ru и (если задан ключ Сбера) остаток токенов Sber Studio."""
-        parts: list[str] = []
+        """Форматированный вывод тарифа и (если задан ключ Сбера) резервного баланса Sber Studio."""
+        lines: list[str] = []
         if self.provider == "cloudru":
-            parts.append("Cloud.ru Preview (0 ₽)")
+            lines.append("• Cloud (Evolution FM Preview): 0 ₽")
 
         if self.credentials:
             with self._lock:
@@ -412,13 +411,13 @@ class GigaChatClient:
                     if resp.status_code == 200:
                         items = resp.json().get("balance", [])
                         if items:
-                            sber_lines = [
-                                f"{it.get('usage')}: {it.get('value'):,}".replace(",", " ")
-                                for it in items
-                            ]
-                            parts.append("Sber Studio -> " + "; ".join(sber_lines))
+                            if self.provider == "cloudru":
+                                lines.append("\n**Резерв Sber Studio:**")
+                            for it in items:
+                                val = f"{it.get('value'):,}".replace(",", " ")
+                                lines.append(f"• {it.get('usage')}: {val}")
                 except Exception as exc:
                     if self.provider == "gigachat":
-                        parts.append(f"ошибка Sber ({exc})")
+                        lines.append(f"• Sber Studio: ошибка ({exc})")
 
-        return "\n".join(parts) if parts else "нет данных"
+        return "\n".join(lines) if lines else "нет данных"
