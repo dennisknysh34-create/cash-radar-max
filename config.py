@@ -20,14 +20,27 @@ def _parse_ssl_verify():
     return raw in ("1", "true", "yes", "on")
 
 
-# --- MAX Bot API (автоматически читает BOT_TOKEN из поля Bot Token на Bothost) ---
+# --- MAX Bot API ---
 MAX_BOT_TOKEN = (os.getenv("MAX_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 MAX_API_BASE_URL = os.getenv("MAX_API_BASE_URL", "https://platform-api2.max.ru").rstrip("/")
 
-# --- GigaChat API (GIGACHAT_API_PERS) ---
+# --- Выбор ИИ-провайдера ("cloudru" или "gigachat") ---
+AI_PROVIDER = os.getenv("AI_PROVIDER", "cloudru").strip().lower()
+
+# --- Cloud.ru Evolution Foundation Models ---
+CLOUDRU_API_KEY = os.getenv("CLOUDRU_API_KEY", "").strip()
+CLOUDRU_MODEL = os.getenv("CLOUDRU_MODEL", "GigaChat/GigaChat-4-708B-A41").strip()
+CLOUDRU_BASE_URL = os.getenv(
+    "CLOUDRU_BASE_URL", "https://foundation-models.api.cloud.ru/v1"
+).rstrip("/")
+CLOUDRU_COOLDOWN_SEC = float(os.getenv("CLOUDRU_COOLDOWN_SEC", "3"))
+CLOUDRU_TIMEOUT_SEC = int(os.getenv("CLOUDRU_TIMEOUT_SEC", "120"))
+CLOUDRU_MAX_TOKENS = int(os.getenv("CLOUDRU_MAX_TOKENS", "2500"))
+
+# --- Sber Studio GigaChat API (резервный / основной при AI_PROVIDER=gigachat) ---
 GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "").strip()
 GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
-GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat").strip()
+GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-3-Pro").strip()
 GIGACHAT_COOLDOWN_SEC = float(os.getenv("GIGACHAT_COOLDOWN_SEC", "15"))
 
 # --- Доступ ---
@@ -38,12 +51,13 @@ ALLOWED_USERS = _parse_id_set(os.getenv("ALLOWED_USERS", "")) | ADMIN_IDS
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "360"))  # 6 минут
 MAX_POST_AGE_HOURS = int(os.getenv("MAX_POST_AGE_HOURS", "18"))
 FIRST_RUN_LOOKBACK_HOURS = int(os.getenv("FIRST_RUN_LOOKBACK_HOURS", "2"))
-MAX_AI_PER_CYCLE = int(os.getenv("MAX_AI_PER_CYCLE", "15"))
+MAX_AI_PER_CYCLE = int(os.getenv("MAX_AI_PER_CYCLE", "10"))
 DEDUP_HOURS = int(os.getenv("DEDUP_HOURS", "12"))
 
 # --- Сеть и хранилище ---
 SSL_VERIFY = _parse_ssl_verify()
-DB_PATH = os.getenv("DB_PATH", "data/cash_radar.db")
+DATA_DIR = os.getenv("DATA_DIR", "data").strip() or "data"
+DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "cash_radar.db"))
 
 # --- Справочники фильтров ---
 DEAL_TYPES = {
